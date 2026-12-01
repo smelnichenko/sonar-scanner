@@ -14,28 +14,27 @@ clone:
         securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000 }
 
 steps:
+  # BuildKit, rootless (ci-tools' buildkit image, under the node's ci-buildkit AppArmor and seccomp profiles - the only
+  # namespace and pods allowed them): this image pushed as :latest and as the commit's short sha
   - name: build-and-push
-    image: gcr.io/kaniko-project/executor:v1.24.0-debug
+    image: git.pmon.dev/schnappy/buildkit:latest
+    pull: true
     commands:
-      - |
-        for i in $(seq 1 60); do
-          wget --no-check-certificate -q -O /dev/null -S --timeout=2 https://git.pmon.dev/v2/ 2>&1 | grep -q "HTTP/" && break
-          sleep 1
-        done
-      - mkdir -p /kaniko/.docker
-      - echo "{\"auths\":{\"git.pmon.dev\":{\"username\":\"$REGISTRY_USER\",\"password\":\"$REGISTRY_TOKEN\"}}}" > /kaniko/.docker/config.json
-      - /kaniko/executor
-          --context=.
-          --destination=git.pmon.dev/schnappy/sonar-scanner:latest
-          --destination=git.pmon.dev/schnappy/sonar-scanner:$(echo "$CI_COMMIT_SHA" | cut -c1-7)
-          --skip-tls-verify-registry=git.pmon.dev
-          --registry-mirror=nexus.pmon.dev:8082
-          --insecure-registry=nexus.pmon.dev:8082
-          --build-arg=http_proxy=http://schnappy-infra-apt-cache.schnappy-infra.svc.cluster.local:3142
-          --cache=false
+      - mkdir -p "$HOME/.docker"
+      - echo "{\"auths\":{\"git.pmon.dev\":{\"username\":\"$REGISTRY_USER\",\"password\":\"$REGISTRY_TOKEN\"}}}" > "$HOME/.docker/config.json"
+      - >-
+        buildctl-daemonless.sh build --frontend dockerfile.v0 --local context=. --local dockerfile=.
+        --opt build-arg:http_proxy=http://schnappy-infra-apt-cache.schnappy-infra.svc.cluster.local:3142
+        --output "type=image,\"name=git.pmon.dev/schnappy/sonar-scanner:latest,git.pmon.dev/schnappy/sonar-scanner:$(echo "$CI_COMMIT_SHA" | cut -c1-7)\",push=true"
+        --progress plain
     backend_options:
       kubernetes:
-        securityContext: { runAsNonRoot: false, runAsUser: 0, runAsGroup: 0 }  # Kaniko builds as root - root only inside its user namespace
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          apparmorProfile: { type: Localhost, localhostProfile: ci-buildkit }
+          seccompProfile: { type: Localhost, localhostProfile: ci-buildkit.json }
         resources:
           requests: { memory: 1Gi }
           limits: { memory: 2Gi }
