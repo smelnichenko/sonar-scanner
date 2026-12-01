@@ -1,6 +1,11 @@
+# CD: on push to main - build and push under this commit's sha, smoke-test THAT image, and only then move :latest to it.
+# :latest is what every repo's CI sonar step pulls, so it moves only to an image that has run. A manual run on a branch
+# builds, pushes under its sha and smoke-tests, and promotes nothing: the way a change to the build is proven before its
+# merge (this repo has no pull-request pipeline).
 when:
   - event: push
     branch: main
+  - event: manual
 
 clone:
   - name: git
@@ -8,14 +13,15 @@ clone:
     settings:
       home: /tmp  # non-root: its credentials file in a home it can write
       partial: false
-      depth: 1
+      # history, not the commit alone: promote-latest judges :latest's commit an ancestor of this one in this checkout
+      depth: 100
     backend_options:
       kubernetes:
         securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000 }
 
 steps:
   # BuildKit, rootless (ci-tools' buildkit image, under the node's ci-buildkit AppArmor and seccomp profiles - the only
-  # namespace and pods allowed them): this image pushed as :latest and as the commit's short sha
+  # namespace and pods allowed them): pushed under this commit's sha, labelled with it for promote-latest
   - name: build-and-push
     image: git.pmon.dev/schnappy/buildkit:latest
     pull: true
@@ -25,7 +31,9 @@ steps:
       - >-
         buildctl-daemonless.sh build --frontend dockerfile.v0 --local context=. --local dockerfile=.
         --opt build-arg:http_proxy=http://schnappy-infra-apt-cache.schnappy-infra.svc.cluster.local:3142
-        --output "type=image,\"name=git.pmon.dev/schnappy/sonar-scanner:latest,git.pmon.dev/schnappy/sonar-scanner:$(echo "$CI_COMMIT_SHA" | cut -c1-7)\",push=true"
+        --opt label:org.opencontainers.image.revision=$CI_COMMIT_SHA
+        --output type=image,name=git.pmon.dev/schnappy/sonar-scanner:$CI_COMMIT_SHA,push=true
+        --metadata-file "$CI_WORKSPACE/.sonar-scanner.json"
         --progress plain
     backend_options:
       kubernetes:
@@ -38,6 +46,44 @@ steps:
         resources:
           requests: { memory: 1Gi }
           limits: { memory: 2Gi }
+        secrets:
+          - name: woodpecker-ci-secrets
+            key: registry_user
+            target:
+              env: REGISTRY_USER
+          - name: woodpecker-ci-secrets
+            key: registry_token
+            target:
+              env: REGISTRY_TOKEN
+
+  # The image just built (pulled afresh), as the CIs run it - uid 1000, the node image's own user: the scanner and its
+  # Java answer (both offline)
+  - name: smoke
+    image: git.pmon.dev/schnappy/sonar-scanner:${CI_COMMIT_SHA}
+    pull: true
+    depends_on: [build-and-push]
+    commands:
+      - sonar-scanner --version
+      - '"$SONAR_SCANNER_JAVA_EXE_PATH" -version'
+    backend_options:
+      kubernetes:
+        securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000 }
+
+  # Only now :latest - the digest BuildKit pushed and smoke ran, copied (never rebuilt), only forward (ci-tools'
+  # ci-promote-latest), and only on a push to main
+  - name: promote-latest
+    image: git.pmon.dev/schnappy/ci-tools:latest
+    pull: true
+    depends_on: [smoke]
+    when:
+      - event: push
+        branch: main
+    commands:
+      - printf '%s' "$REGISTRY_TOKEN" | crane auth login git.pmon.dev -u "$REGISTRY_USER" --password-stdin
+      - ci-promote-latest git.pmon.dev/schnappy/sonar-scanner "$(jq -r '."containerimage.digest"' "$CI_WORKSPACE/.sonar-scanner.json")"
+    backend_options:
+      kubernetes:
+        securityContext: { runAsNonRoot: true }  # ci-tools' USER 1000:1000
         secrets:
           - name: woodpecker-ci-secrets
             key: registry_user
